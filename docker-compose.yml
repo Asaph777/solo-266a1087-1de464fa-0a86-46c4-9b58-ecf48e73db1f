@@ -3,8 +3,12 @@ name: coldstore-temp
 services:
   api:
     build: .
+    # The sampling UDP ports are published to the host so a reload to a
+    # different port list is reachable without recreating the container.
+    # Keep this range equal to (or a superset of) the lists sent to PUT /pool.
     ports:
       - "8000:8000"
+      - "5001-5013:5001-5013/udp"
     environment:
       DEVICES: '{"thermostat-1": "thermostat-1:9101", "thermostat-2": "thermostat-2:9102"}'
       PORT_POOL: "5001-5005"

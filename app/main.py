@@ -4,11 +4,20 @@ from __future__ import annotations
 import asyncio
 import socket
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
 
-from .config import load_settings
-from .pool import BusyError, DeviceQueryPool, QueryTimeoutError
+from .config import load_settings, parse_port_list
+from .pool import (
+    BusyError,
+    DeviceQueryPool,
+    PoolConfigError,
+    PortBindError,
+    QueryTimeoutError,
+    normalise_ports,
+)
 
 settings = load_settings()
 pool = DeviceQueryPool(
@@ -55,7 +64,21 @@ async def lifespan(app: FastAPI):
     await pool.close()
 
 
-app = FastAPI(title="Cold-store temperature sampler", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Cold-store temperature sampler", version="1.1.0", lifespan=lifespan)
+
+
+class PortListRequest(BaseModel):
+    """New local UDP port list.
+
+    ``ports`` may be an array of port numbers (``[5001, 5002]``) or a spec
+    string using the same syntax as ``PORT_POOL`` (``"5001-5005"``).
+    """
+
+    ports: Any = Field(
+        ...,
+        description='port list, e.g. [5001, 5002] or "5007-5010"',
+        examples=[[5001, 5002, 5003]],
+    )
 
 
 @app.get("/healthz")
@@ -109,13 +132,62 @@ async def sample(device: str = Query(..., description="device name from /devices
 
 @app.get("/pool")
 async def pool_state() -> dict:
-    """Debug view of the port pool: in-flight pairs, quarantines, counters."""
+    """Debug view of the port pool.
+
+    ``current_ports`` is the list that serves new queries; ``draining_ports``
+    are ports already removed from the list that still hold in-flight queries
+    and therefore cannot be closed yet.  Firewall rules can be dropped for a
+    port once it shows up in neither section.
+    """
 
     def name_of(addr: tuple[str, int]) -> str:
         return name_by_addr.get(addr, f"{addr[0]}:{addr[1]}")
 
+    state = pool.snapshot(name_of)
     return {
         "query_timeout_seconds": settings.query_timeout_seconds,
         "quarantine_seconds": settings.quarantine_seconds,
-        "ports": pool.snapshot(name_of),
+        "current_ports": state["current_ports"],
+        "draining_ports": state["draining_ports"],
     }
+
+
+def _parse_reload_ports(raw: str) -> tuple[int, ...]:
+    """Parse the ``PORT_POOL`` syntax, translating errors to PoolConfigError."""
+    try:
+        return parse_port_list(raw)
+    except ValueError as exc:
+        raise PoolConfigError(str(exc)) from exc
+
+
+@app.put("/pool")
+async def replace_pool_ports(body: PortListRequest) -> dict:
+    """Replace the local UDP port list.
+
+    200: the new list is in force.  Ports dropped from the list may still
+    appear under ``draining_ports`` until their in-flight queries finish.
+
+    409: a newly added port could not be bound; the ports bound by this
+    attempt were released and the previous list is unchanged.  (422: the
+    submitted list itself is unusable.)
+    """
+    try:
+        if isinstance(body.ports, str):
+            ports = _parse_reload_ports(body.ports)
+        elif isinstance(body.ports, (list, tuple)):
+            ports = normalise_ports(body.ports)
+        else:
+            raise PoolConfigError("ports must be a list of port numbers or a string spec")
+    except PoolConfigError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid port list: {exc}")
+    try:
+        return await pool.replace_ports(ports)
+    except PortBindError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"port {exc.port} could not be bound ({exc.cause}); "
+                "the new ports bound by this attempt were released and the "
+                "previous port list is still in force"
+            ),
+        )

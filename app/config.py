@@ -9,12 +9,12 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class Settings:
     devices: dict[str, tuple[str, int]]  # device name -> (host, port)
-    pool_ports: tuple[int, ...]          # fixed pool of local UDP ports
+    pool_ports: tuple[int, ...]          # initial local UDP port list (replaceable via API)
     query_timeout_seconds: float         # how long to wait for a reply
     quarantine_seconds: float            # how long a (port, device) pair stays frozen after a timeout
 
 
-def _parse_port_pool(spec: str) -> tuple[int, ...]:
+def parse_port_list(spec: str) -> tuple[int, ...]:
     """Parse e.g. "5001-5005" or "5001,5003,5007-5009" into a tuple of ports."""
     ports: list[int] = []
     for chunk in spec.split(","):
@@ -59,7 +59,7 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     )
     return Settings(
         devices=_parse_devices(devices_raw),
-        pool_ports=_parse_port_pool(env.get("PORT_POOL", "5001-5005")),
+        pool_ports=parse_port_list(env.get("PORT_POOL", "5001-5005")),
         query_timeout_seconds=float(env.get("QUERY_TIMEOUT_SECONDS", "2.0")),
         quarantine_seconds=float(env.get("QUARANTINE_SECONDS", "30.0")),
     )
